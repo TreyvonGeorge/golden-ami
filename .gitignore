@@ -1,0 +1,17 @@
+# scan reports are build artifacts, not source
+scans/
+
+# Packer
+packer_cache/
+crash.log
+*.auto.pkrvars.hcl
+
+# Secrets, never commit these
+*.pem
+*.key
+.env
+.vault_pass*
+
+# Ansible and editor noise
+*.retry
+.vscode/
