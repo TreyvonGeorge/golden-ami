@@ -1,0 +1,32 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "KeyAdmin",
+      "Effect": "Allow",
+      "Principal": { "AWS": "arn:aws:iam::288472616344:root" },
+      "Action": "kms:*",
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowSharedAccountsToUseKeyForAmi",
+      "Effect": "Allow",
+      "Principal": { "AWS": ["arn:aws:iam::SHARED_ACCOUNT_ID:root"] },
+      "Action": [
+        "kms:Decrypt",
+        "kms:DescribeKey",
+        "kms:ReEncrypt*",
+        "kms:GenerateDataKeyWithoutPlaintext"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "AllowSharedAccountsToCreateGrantsForEbs",
+      "Effect": "Allow",
+      "Principal": { "AWS": ["arn:aws:iam::SHARED_ACCOUNT_ID:root"] },
+      "Action": "kms:CreateGrant",
+      "Resource": "*",
+      "Condition": { "Bool": { "kms:GrantIsForAWSResource": "true" } }
+    }
+  ]
+}

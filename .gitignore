@@ -15,3 +15,5 @@ crash.log
 # Ansible and editor noise
 *.retry
 .vscode/
+# Packer build output (AMI IDs)
+manifest.json

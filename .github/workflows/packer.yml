@@ -1,0 +1,83 @@
+name: golden-ami
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    paths: [packer/**, ansible/**, scripts/**, .github/workflows/packer.yml]
+  workflow_dispatch:
+  # Rebuild weekly so new instances start fully patched. Uncomment to enable.
+  # schedule:
+  #   - cron: "0 6 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: golden-ami-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PACKER_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }} # avoids rate limits in `packer init`
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-packer@v3
+      - name: Install ansible-core
+        run: pipx install ansible-core
+      - name: packer fmt / validate (no AWS calls)
+        run: |
+          packer init packer/
+          packer fmt -check -diff -recursive packer/
+          packer validate -syntax-only packer/
+      - name: ansible syntax check
+        run: ansible-playbook --syntax-check -i localhost, ansible/harden.yml
+      - name: shellcheck
+        run: shellcheck scripts/*.sh
+
+  build:
+    needs: lint
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    environment: aws # optional: add required reviewers / restrict to main in repo settings
+    permissions:
+      contents: read
+      id-token: write # OIDC -> AWS, no long-lived keys
+    env:
+      PKR_VAR_region: ${{ vars.AWS_REGION || 'us-east-1' }}
+      PKR_VAR_subnet_id: ${{ vars.PACKER_SUBNET_ID }}
+      PKR_VAR_kms_key_id: ${{ vars.AMI_KMS_KEY_ID }}
+      PKR_VAR_ami_users: ${{ vars.AMI_SHARE_ACCOUNTS || '[]' }}
+      PKR_VAR_ami_org_arns: ${{ vars.AMI_SHARE_ORG_ARNS || '[]' }}
+      PKR_VAR_ami_ou_arns: ${{ vars.AMI_SHARE_OU_ARNS || '[]' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-packer@v3
+      - name: Install ansible-core
+        run: pipx install ansible-core
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
+          role-session-name: golden-ami-${{ github.run_id }}
+      - name: packer init / validate
+        run: |
+          packer init packer/
+          packer validate packer/
+      - name: packer build
+        run: packer build -color=false -timestamp-ui packer/
+      - name: Report AMI
+        if: success()
+        run: |
+          ami=$(jq -r '.builds[-1].artifact_id' manifest.json)
+          echo "### Built AMI: \`${ami}\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: packer-manifest
+          path: manifest.json
+          if-no-files-found: ignore

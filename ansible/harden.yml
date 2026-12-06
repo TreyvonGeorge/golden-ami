@@ -1,0 +1,339 @@
+---
+# Stage 2: harden AlmaLinux 10 and install a production-ready nginx.
+# Uses only ansible.builtin modules, so no extra collections are needed.
+- name: Harden AlmaLinux 10 and install nginx
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    # Apply security errata automatically on running instances.
+    # Set false if you only patch by rebuilding/replacing AMIs.
+    auto_security_updates: true
+
+    firewall_services: [ssh, http, https]
+    # Keep dhcpv6-client: EC2 assigns IPv6 addresses via DHCPv6.
+    firewall_remove_services: [cockpit]
+
+    baseline_packages:
+      - nginx
+      - firewalld
+      - audit
+      - audit-rules # EL10: provides /etc/audit/rules.d and augenrules
+      - chrony
+      - dnf-automatic
+      - policycoreutils-python-utils
+      - openssl
+
+    absent_packages: [telnet, telnet-server, rsh, rsh-server, tftp, tftp-server, ypbind, xinetd]
+    unwanted_services: [cockpit.socket, avahi-daemon, cups, rpcbind, bluetooth, kdump]
+
+  tasks:
+    - name: Confirm target is AlmaLinux / EL 10
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == "RedHat"
+          - ansible_facts.distribution_major_version == "10"
+
+    # ---------------------------------------------------------------- packages
+    - name: Install baseline packages
+      ansible.builtin.dnf:
+        name: "{{ baseline_packages }}"
+        state: present
+
+    - name: Ensure every config directory this playbook writes to exists
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - /etc/ssh/sshd_config.d
+        - /etc/sysctl.d
+        - /etc/modprobe.d
+        - /etc/security/limits.d
+        - /etc/systemd/coredump.conf.d
+        - /etc/systemd/journald.conf.d
+        - /etc/audit/rules.d
+        - /etc/nginx/conf.d
+        - /etc/nginx/snippets
+        - /etc/systemd/system/nginx.service.d
+
+    - name: Remove legacy/insecure packages
+      ansible.builtin.dnf:
+        name: "{{ absent_packages }}"
+        state: absent
+
+    - name: Gather service facts
+      ansible.builtin.service_facts:
+
+    - name: Disable unneeded services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: false
+        state: stopped
+      loop: "{{ unwanted_services }}"
+      when: item in ansible_facts.services or (item ~ '.service') in ansible_facts.services
+
+    # rpcbind is socket-activated; disabling only the service leaves port 111 listening.
+    - name: Disable rpcbind socket
+      ansible.builtin.systemd_service:
+        name: rpcbind.socket
+        enabled: false
+        state: stopped
+      when: "'rpcbind.service' in ansible_facts.services"
+
+    # ---------------------------------------------------------------- SELinux
+    - name: Persist SELinux enforcing mode
+      ansible.builtin.lineinfile:
+        path: /etc/selinux/config
+        regexp: '^SELINUX='
+        line: SELINUX=enforcing
+
+    - name: Check current SELinux mode
+      ansible.builtin.command: getenforce
+      register: selinux_mode
+      changed_when: false
+
+    - name: SELinux must be enforcing
+      ansible.builtin.assert:
+        that: selinux_mode.stdout == "Enforcing"
+        fail_msg: "SELinux is {{ selinux_mode.stdout }}; refusing to build a golden image without it"
+
+    # ---------------------------------------------------------------- SSH
+    # 01- sorts before 50-redhat.conf / 50-cloud-init.conf; sshd uses the first value it reads.
+    - name: Install SSH hardening drop-in
+      ansible.builtin.copy:
+        src: files/sshd-01-hardening.conf
+        dest: /etc/ssh/sshd_config.d/01-hardening.conf
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Install login banners
+      ansible.builtin.copy:
+        src: files/issue
+        dest: "{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [/etc/issue, /etc/issue.net]
+
+    - name: Validate sshd config (applies on next boot; sshd is not restarted mid-build)
+      ansible.builtin.command: sshd -t
+      changed_when: false
+
+    # ---------------------------------------------------------------- kernel
+    - name: Install hardening sysctls
+      ansible.builtin.copy:
+        src: files/sysctl-99-hardening.conf
+        dest: /etc/sysctl.d/99-hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Apply sysctls
+      ansible.builtin.command: sysctl --system
+      changed_when: false
+
+    - name: Disable unused filesystems and network protocols
+      ansible.builtin.copy:
+        src: files/modprobe-hardening.conf
+        dest: /etc/modprobe.d/hardening.conf
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Disable core dumps (limits)
+      ansible.builtin.copy:
+        dest: /etc/security/limits.d/10-no-core.conf
+        content: "* hard core 0\n"
+        mode: "0644"
+
+    - name: Create systemd coredump drop-in dir
+      ansible.builtin.file:
+        path: /etc/systemd/coredump.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Disable core dumps (systemd-coredump)
+      ansible.builtin.copy:
+        dest: /etc/systemd/coredump.conf.d/disable.conf
+        content: "[Coredump]\nStorage=none\nProcessSizeMax=0\n"
+        mode: "0644"
+
+    # Some AlmaLinux images ship /etc/systemd/system/ctrl-alt-del.target -> reboot.target,
+    # which blocks masking. Remove it first.
+    - name: Check for existing ctrl-alt-del.target override
+      ansible.builtin.stat:
+        path: /etc/systemd/system/ctrl-alt-del.target
+      register: cad_target
+
+    - name: Remove existing ctrl-alt-del.target override
+      ansible.builtin.file:
+        path: /etc/systemd/system/ctrl-alt-del.target
+        state: absent
+      when: cad_target.stat.exists and cad_target.stat.islnk and cad_target.stat.lnk_target != '/dev/null'
+
+    - name: Mask ctrl-alt-del reboot
+      ansible.builtin.systemd_service:
+        name: ctrl-alt-del.target
+        masked: true
+
+    # ---------------------------------------------------------------- logging / audit
+    - name: Create journald drop-in dir
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: "0755"
+
+    - name: Persistent, size-capped journal
+      ansible.builtin.copy:
+        dest: /etc/systemd/journald.conf.d/10-golden.conf
+        content: "[Journal]\nStorage=persistent\nCompress=yes\nSystemMaxUse=500M\n"
+        mode: "0644"
+
+    - name: Install audit rules
+      ansible.builtin.copy:
+        src: files/audit-50-hardening.rules
+        dest: /etc/audit/rules.d/50-hardening.rules
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Enable auditd
+      ansible.builtin.systemd_service:
+        name: auditd
+        enabled: true
+        state: started
+
+    - name: Load audit rules (fails the build if a rule is invalid)
+      ansible.builtin.command: augenrules --load
+      changed_when: false
+
+    # ---------------------------------------------------------------- time
+    - name: Prefer Amazon Time Sync Service
+      ansible.builtin.lineinfile:
+        path: /etc/chrony.conf
+        line: server 169.254.169.123 prefer iburst minpoll 4 maxpoll 4
+        insertbefore: BOF
+
+    - name: Enable chronyd
+      ansible.builtin.systemd_service:
+        name: chronyd
+        enabled: true
+
+    # ---------------------------------------------------------------- updates
+    - name: Configure dnf-automatic for security updates
+      ansible.builtin.lineinfile:
+        path: /etc/dnf/automatic.conf
+        regexp: '^{{ item.key }}\s*='
+        line: "{{ item.key }} = {{ item.value }}"
+        insertafter: '^\[commands\]'
+      loop:
+        - { key: upgrade_type, value: security }
+        - { key: apply_updates, value: "yes" }
+
+    - name: Enable dnf-automatic timer
+      ansible.builtin.systemd_service:
+        name: dnf-automatic.timer
+        enabled: "{{ auto_security_updates }}"
+
+    # ---------------------------------------------------------------- firewall
+    # Defense in depth behind security groups. ssh stays allowed so Packer keeps its session.
+    - name: Enable and start firewalld
+      ansible.builtin.systemd_service:
+        name: firewalld
+        enabled: true
+        state: started
+
+    - name: Check allowed firewall services
+      ansible.builtin.command: firewall-cmd --permanent --query-service={{ item }}
+      register: fw_query
+      changed_when: false
+      failed_when: fw_query.rc not in [0, 1]
+      loop: "{{ firewall_services + firewall_remove_services }}"
+
+    - name: Allow required firewall services
+      ansible.builtin.command: firewall-cmd --permanent --add-service={{ item.item }}
+      loop: "{{ fw_query.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      when: item.item in firewall_services and item.rc == 1
+
+    - name: Remove unneeded firewall services
+      ansible.builtin.command: firewall-cmd --permanent --remove-service={{ item.item }}
+      loop: "{{ fw_query.results }}"
+      loop_control: { label: "{{ item.item }}" }
+      when: item.item in firewall_remove_services and item.rc == 0
+
+    - name: Reload firewalld
+      ansible.builtin.command: firewall-cmd --reload
+      changed_when: false
+
+    # ---------------------------------------------------------------- nginx
+    - name: Create nginx snippets dir
+      ansible.builtin.file:
+        path: /etc/nginx/snippets
+        state: directory
+        mode: "0755"
+
+    - name: Install nginx snippets
+      ansible.builtin.copy:
+        src: "files/nginx/snippets/{{ item }}"
+        dest: "/etc/nginx/snippets/{{ item }}"
+        mode: "0644"
+      loop: [security-headers.conf, tls.conf]
+
+    - name: Install nginx main config
+      ansible.builtin.copy:
+        src: files/nginx/nginx.conf
+        dest: /etc/nginx/nginx.conf
+        mode: "0644"
+        backup: true
+
+    - name: Install default server
+      ansible.builtin.copy:
+        src: files/nginx/default.conf
+        dest: /etc/nginx/conf.d/default.conf
+        mode: "0644"
+
+    - name: Replace stock welcome page
+      ansible.builtin.copy:
+        dest: /usr/share/nginx/html/index.html
+        content: "<!doctype html><title>OK</title><p>OK</p>\n"
+        mode: "0644"
+
+    - name: Create nginx systemd drop-in dir
+      ansible.builtin.file:
+        path: /etc/systemd/system/nginx.service.d
+        state: directory
+        mode: "0755"
+
+    - name: nginx systemd limits and sandboxing
+      ansible.builtin.copy:
+        src: files/nginx/nginx-service-override.conf
+        dest: /etc/systemd/system/nginx.service.d/override.conf
+        mode: "0644"
+
+    - name: Restore SELinux contexts on nginx files
+      ansible.builtin.command: restorecon -R /etc/nginx /usr/share/nginx/html
+      changed_when: false
+
+    - name: Validate nginx config
+      ansible.builtin.command: nginx -t
+      changed_when: false
+
+    - name: Enable and (re)start nginx
+      ansible.builtin.systemd_service:
+        name: nginx
+        enabled: true
+        state: restarted
+        daemon_reload: true
+
+    - name: Smoke-test nginx health endpoint
+      ansible.builtin.uri:
+        url: http://127.0.0.1/healthz
+        return_content: true
+      register: health
+      failed_when: health.status != 200 or health.content | trim != "ok"

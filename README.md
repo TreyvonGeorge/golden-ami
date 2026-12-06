@@ -1,0 +1,123 @@
+# golden-ami
+
+Hardened AlmaLinux 10 (arm64) AMI for running nginx on AWS, built with Packer and Ansible.
+
+## Build
+
+Prereqs: Packer, Ansible (`brew install packer ansible`), AWS credentials for the target account.
+
+```sh
+packer init packer/
+packer validate packer/
+packer build packer/                       # -var region=us-west-2 to change region
+```
+
+The AMI ID is written to `manifest.json`.
+
+## Pipeline
+
+1. `dnf update`
+2. `scripts/install-ssm-agent.sh`: SSM agent, for shell access without opening port 22
+3. `ansible/harden.yml`: OS hardening plus nginx
+4. `scripts/validate.sh`: fails the build if SELinux, sshd, nginx, firewall or services aren't as expected
+5. `scripts/cleanup.sh`: removes keys, machine-id, logs and cloud-init state
+
+## What's in the image
+
+| Area | Setting |
+|---|---|
+| Access | IMDSv2 required; SSH key-only, no root, no forwarding; SSM agent enabled |
+| MAC | SELinux enforcing (the build fails otherwise) |
+| Firewall | firewalld: ssh, http, https only |
+| Kernel | sysctl network/kernel hardening; unused fs/protocol modules disabled; no core dumps |
+| Audit | auditd rules for identity, sudoers, sshd, SELinux, time, modules, `/etc/nginx` |
+| Time | chrony prefers Amazon Time Sync (169.254.169.123) |
+| Patching | `dnf-automatic` applies **security** errata daily (`auto_security_updates` in the playbook) |
+| Disk | Encrypted gp3 root volume |
+| nginx | `server_tokens off`, request limits and timeouts, TLS 1.2/1.3 using the system crypto policy, security headers, systemd sandboxing, `LimitNOFILE=65535` |
+
+## Using nginx
+
+* The default server listens on `:80` and serves `/healthz`. Use that as the ALB target-group health check path.
+* Put your sites in `/etc/nginx/conf.d/*.conf`. Snippets:
+  * `include /etc/nginx/snippets/security-headers.conf;`
+  * `include /etc/nginx/snippets/tls.conf;` (adds HSTS) when terminating TLS on the instance
+* **Reverse proxy to a local app:** SELinux blocks nginx from making outbound connections by default. Enable it with
+  `setsebool -P httpd_can_network_connect 1`. For a non-standard listen port, run
+  `semanage port -a -t http_port_t -p tcp <port>` and `firewall-cmd --permanent --add-port=<port>/tcp && firewall-cmd --reload`.
+* **Serving content from a custom directory:** label it with `semanage fcontext -a -t httpd_sys_content_t '/srv/www(/.*)?' && restorecon -R /srv/www`.
+* **Behind an ALB:** keepalive is set to 75s, longer than the ALB's 60s idle timeout. To log client IPs, add
+  `set_real_ip_from <vpc-cidr>; real_ip_header X-Forwarded-For;`.
+
+## Notes
+
+* `AllowTcpForwarding no` and `ip_forward = 0` will break SSH tunnels and containers. Relax them in
+  `ansible/files/` if you need either.
+* If you rely on SSM only, you can remove `ssh` from `firewall_services` and drop port 22 from your security groups.
+
+## CI: building from GitHub Actions
+
+`.github/workflows/packer.yml`:
+
+* **Pull requests:** `packer fmt`/`validate`, ansible syntax check and shellcheck. No AWS access.
+* **Push to `main` / manual run:** builds the AMI in your account. Auth uses GitHub OIDC, so no AWS keys are stored in GitHub.
+
+### One-time AWS setup (run with admin credentials, in the account that will own the AMI)
+
+```sh
+ACCOUNT_ID=288472616344   # aws sts get-caller-identity should show this account
+
+# 1. Trust GitHub's OIDC issuer (once per account)
+aws iam create-open-id-connect-provider \
+  --url https://token.actions.githubusercontent.com \
+  --client-id-list sts.amazonaws.com
+
+# 2. Role that only this repo's `aws` environment can assume
+aws iam create-role --role-name golden-ami-packer \
+  --assume-role-policy-document file://iam/github-oidc-trust.json
+
+# 3. Packer permissions (replace KEY_ID in the KMS statement, or delete that statement if not sharing)
+aws iam put-role-policy --role-name golden-ami-packer \
+  --policy-name packer-build --policy-document file://iam/packer-build-policy.json
+```
+
+### GitHub setup
+
+```sh
+gh variable set AWS_ROLE_ARN --body "arn:aws:iam::$ACCOUNT_ID:role/golden-ami-packer"
+gh variable set AWS_REGION   --body "us-east-1"
+```
+
+Under **Settings → Environments → `aws`**, limit deployment branches to `main` and optionally add required reviewers.
+The role trust policy only accepts tokens from that environment.
+
+| Repo variable | Purpose |
+|---|---|
+| `AWS_ROLE_ARN` | Role assumed through OIDC (required) |
+| `AWS_REGION` | Build region (default `us-east-1`) |
+| `PACKER_SUBNET_ID` | Build subnet if the account has no default VPC. It must assign public IPs. |
+| `AMI_KMS_KEY_ID` | Customer-managed KMS key ARN (required for sharing) |
+| `AMI_SHARE_ACCOUNTS` | JSON list of account IDs, e.g. `["111122223333"]` |
+| `AMI_SHARE_ORG_ARNS` / `AMI_SHARE_OU_ARNS` | JSON list of Organization / OU ARNs |
+
+## Sharing the AMI with other AWS accounts
+
+The root volume is encrypted, and **AMIs encrypted with the default `aws/ebs` key cannot be shared**.
+To share, use a customer-managed key:
+
+```sh
+# Replace SHARED_ACCOUNT_ID in the policy first
+aws kms create-key --description "golden-ami EBS" --policy file://iam/kms-key-policy.json
+aws kms create-alias --alias-name alias/golden-ami --target-key-id <KeyId>
+gh variable set AMI_KMS_KEY_ID     --body "arn:aws:kms:us-east-1:$ACCOUNT_ID:key/<KeyId>"
+gh variable set AMI_SHARE_ACCOUNTS --body '["111122223333"]'
+```
+
+Locally, the same settings are Packer variables, e.g. `packer build -var 'ami_users=["111122223333"]' -var kms_key_id=arn:... packer/`.
+
+Consuming accounts:
+* The shared AMI appears under **AMIs → Private images** (or `aws ec2 describe-images --executable-users self`).
+* To launch it, the launching principal (user, role, or ASG service-linked role) needs `kms:CreateGrant`/`Decrypt`/`DescribeKey` on your key in its own IAM policy.
+  The key policy alone is not enough.
+* For stability, they can `aws ec2 copy-image` it into their own account and re-encrypt it with their own key.
+* The AMI is regional. To use it in other regions, add `ami_regions` and `region_kms_key_ids` to the Packer source.
