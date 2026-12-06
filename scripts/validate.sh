@@ -26,6 +26,13 @@ echo "== firewall"
 sudo firewall-cmd --permanent --query-service=http  || fail "http not allowed"
 sudo firewall-cmd --permanent --query-service=https || fail "https not allowed"
 
+echo "== audit rules"
+audit_rules="$(sudo auditctl -l)"
+grep -q 'arch=b64' <<<"$audit_rules" || fail "hardening audit rules not loaded"
+if [[ "$(uname -m)" == "x86_64" ]]; then
+  grep -q 'arch=b32' <<<"$audit_rules" || fail "32-bit syscall audit rules not loaded"
+fi
+
 echo "== enabled services"
 for svc in nginx firewalld auditd chronyd amazon-ssm-agent dnf-automatic.timer; do
   systemctl is-enabled --quiet "$svc" || fail "$svc not enabled"

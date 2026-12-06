@@ -1,4 +1,5 @@
-## Managed by golden-ami. Syscall rules are b64-only so they load on both aarch64 and x86_64.
+## Managed by golden-ami. Syscall rules here are b64 so they load on both aarch64 and x86_64.
+## x86_64 also gets the b32 equivalents from 51-hardening-b32.rules.
 
 # Identity and privilege
 -w /etc/passwd -p wa -k identity

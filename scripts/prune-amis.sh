@@ -2,6 +2,7 @@
 # CI helper (runs on the GitHub runner, not in the image).
 # Keep the newest N golden AMIs; deregister older ones and delete their snapshots.
 # Usage: prune-amis.sh <keep> [ami-id-to-never-delete]
+# AMI_NAME_TAG selects which arch to prune (golden-alma10-arm64 or golden-alma10-x86_64).
 # Set DRY_RUN=1 to only print what would be deleted.
 set -euo pipefail
 

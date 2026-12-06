@@ -10,9 +10,13 @@ variable "region" {
   default = "us-east-1"
 }
 
-variable "instance_type" {
-  type    = string
-  default = "t4g.medium"
+# Build instance type per architecture.
+variable "instance_types" {
+  type = map(string)
+  default = {
+    arm64  = "t4g.medium"
+    x86_64 = "t3.medium"
+  }
 }
 
 variable "root_volume_size" {
@@ -57,13 +61,13 @@ locals {
   repo_root = "${path.root}/.."
 }
 
+# Shared settings for every architecture. Arch-specific fields (instance type, source AMI,
+# names, tags) are set per build below; Packer does not allow setting a field in both places.
+
 source "amazon-ebs" "alma" {
-  region          = var.region
-  instance_type   = var.instance_type
-  subnet_id       = var.subnet_id
-  ssh_username    = "ec2-user"
-  ami_name        = "golden-alma10-arm64-${local.timestamp}"
-  ami_description = "Hardened AlmaLinux 10 (arm64) golden image with nginx"
+  region       = var.region
+  subnet_id    = var.subnet_id
+  ssh_username = "ec2-user"
 
   # Resulting AMI requires IMDSv2.
   imds_support = "v2.0"
@@ -86,17 +90,6 @@ source "amazon-ebs" "alma" {
   temporary_key_pair_type                   = "ed25519"
   ssh_timeout                               = "10m"
 
-  source_ami_filter {
-    filters = {
-      name                = "AlmaLinux OS 10*"
-      architecture        = "arm64"
-      virtualization-type = "hvm"
-      root-device-type    = "ebs"
-    }
-    owners      = ["764336703387"] # AlmaLinux official AMI owner ID
-    most_recent = true
-  }
-
   launch_block_device_mappings {
     device_name           = "/dev/sda1" # confirm with RootDeviceName from describe-images
     volume_size           = var.root_volume_size
@@ -105,26 +98,47 @@ source "amazon-ebs" "alma" {
     kms_key_id            = var.kms_key_id
     delete_on_termination = true
   }
-
-  tags = {
-    Name      = "golden-alma10-arm64"
-    Project   = "golden-ami"
-    Arch      = "arm64"
-    SourceAMI = "{{ .SourceAMI }}"
-    BuildTime = local.timestamp
-  }
-  snapshot_tags = {
-    Name    = "golden-alma10-arm64"
-    Project = "golden-ami"
-  }
-  run_tags = {
-    Name    = "packer-golden-alma10-arm64"
-    Project = "golden-ami"
-  }
 }
 
 build {
-  sources = ["source.amazon-ebs.alma"]
+  # Build one arch with: packer build -only='amazon-ebs.arm64' packer/   (or amazon-ebs.x86_64)
+  dynamic "source" {
+    for_each = ["arm64", "x86_64"]
+    labels   = ["amazon-ebs.alma"]
+    content {
+      name            = source.value
+      instance_type   = var.instance_types[source.value]
+      ami_name        = "golden-alma10-${source.value}-${local.timestamp}"
+      ami_description = "Hardened AlmaLinux 10 (${source.value}) golden image with nginx"
+
+      source_ami_filter {
+        filters = {
+          name                = "AlmaLinux OS 10*"
+          architecture        = source.value
+          virtualization-type = "hvm"
+          root-device-type    = "ebs"
+        }
+        owners      = ["764336703387"] # AlmaLinux official AMI owner ID
+        most_recent = true
+      }
+
+      tags = {
+        Name      = "golden-alma10-${source.value}"
+        Project   = "golden-ami"
+        Arch      = source.value
+        SourceAMI = "{{ .SourceAMI }}"
+        BuildTime = local.timestamp
+      }
+      snapshot_tags = {
+        Name    = "golden-alma10-${source.value}"
+        Project = "golden-ami"
+      }
+      run_tags = {
+        Name    = "packer-golden-alma10-${source.value}"
+        Project = "golden-ami"
+      }
+    }
+  }
 
   provisioner "shell" {
     inline = ["sudo dnf -y update"]
@@ -153,7 +167,8 @@ build {
   }
 
   post-processor "manifest" {
-    output     = "${local.repo_root}/manifest.json"
-    strip_path = true
+    output      = "${local.repo_root}/manifest.json"
+    strip_path  = true
+    custom_data = { arch = source.name }
   }
 }

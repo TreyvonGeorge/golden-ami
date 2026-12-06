@@ -1,0 +1,12 @@
+## Managed by golden-ami. x86_64 only: catch the same syscalls made through the 32-bit
+## (b32) interface, which the b64 rules in 50-hardening.rules don't see. aarch64 has no
+## b32 table, so these rules are not installed there.
+
+# Time
+-a always,exit -F arch=b32 -S adjtimex,settimeofday,clock_settime -k time-change
+
+# Network config
+-a always,exit -F arch=b32 -S sethostname,setdomainname -k system-locale
+
+# Kernel modules
+-a always,exit -F arch=b32 -S init_module,finit_module,delete_module -k modules

@@ -202,6 +202,16 @@
         group: root
         mode: "0600"
 
+    # 32-bit syscalls bypass b64 rules on x86_64. aarch64 has no b32 table, so x86_64 only.
+    - name: Install 32-bit syscall audit rules (x86_64)
+      ansible.builtin.copy:
+        src: files/audit-51-hardening-b32.rules
+        dest: /etc/audit/rules.d/51-hardening-b32.rules
+        owner: root
+        group: root
+        mode: "0600"
+      when: ansible_facts.architecture == "x86_64"
+
     - name: Enable auditd
       ansible.builtin.systemd_service:
         name: auditd

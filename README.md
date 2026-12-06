@@ -1,6 +1,6 @@
 # golden-ami
 
-Hardened AlmaLinux 10 (arm64) AMI for running nginx on AWS, built with Packer and Ansible.
+Hardened AlmaLinux 10 AMIs (arm64 and x86_64) for running nginx on AWS, built with Packer and Ansible.
 
 ## Build
 
@@ -9,10 +9,12 @@ Prereqs: Packer, Ansible (`brew install packer ansible`), AWS credentials for th
 ```sh
 packer init packer/
 packer validate packer/
-packer build packer/                       # -var region=us-west-2 to change region
+packer build packer/                       # builds both arm64 and x86_64 in parallel
+packer build -only='amazon-ebs.x86_64' packer/   # just one arch (or amazon-ebs.arm64)
 ```
 
-The AMI ID is written to `manifest.json`.
+`-var region=us-west-2` changes the region. Build instance types are set by the `instance_types` map
+(defaults `t4g.medium` / `t3.medium`). AMI IDs are written to `manifest.json`, with `custom_data.arch` on each entry.
 
 ## Pipeline
 
@@ -30,7 +32,7 @@ The AMI ID is written to `manifest.json`.
 | MAC | SELinux enforcing (the build fails otherwise) |
 | Firewall | firewalld: ssh, http, https only |
 | Kernel | sysctl network/kernel hardening; unused fs/protocol modules disabled; no core dumps |
-| Audit | auditd rules for identity, sudoers, sshd, SELinux, time, modules, `/etc/nginx` |
+| Audit | auditd rules for identity, sudoers, sshd, SELinux, time, modules, `/etc/nginx`; on x86_64 the syscall rules also cover 32-bit (b32) calls |
 | Time | chrony prefers Amazon Time Sync (169.254.169.123) |
 | Patching | `dnf-automatic` applies **security** errata daily (`auto_security_updates` in the playbook) |
 | Disk | Encrypted gp3 root volume |
@@ -60,10 +62,11 @@ The AMI ID is written to `manifest.json`.
 `.github/workflows/packer.yml`:
 
 * **Pull requests:** `packer fmt`/`validate`, ansible syntax check and shellcheck. No AWS access.
-* **Push to `main` / manual run / every Monday 06:00 UTC:** builds the AMI in your account. Auth uses GitHub OIDC, so no AWS keys are stored in GitHub.
+* **Push to `main` / manual run / every Monday 06:00 UTC:** builds both AMIs in your account, as a matrix job per arch
+  (each arch publishes and prunes independently; one failing doesn't cancel the other). Auth uses GitHub OIDC, so no AWS keys are stored in GitHub.
   After a successful build, the workflow:
-  1. Writes the AMI ID to SSM parameter **`/golden-ami/alma10-arm64/latest`**.
-  2. Keeps the newest `KEEP_AMIS` AMIs (default 3) and deregisters older ones and deletes their snapshots (`scripts/prune-amis.sh`).
+  1. Writes the AMI ID to SSM parameter **`/golden-ami/alma10-arm64/latest`** or **`/golden-ami/alma10-x86_64/latest`**.
+  2. Keeps the newest `KEEP_AMIS` AMIs per arch (default 3) and deregisters older ones and deletes their snapshots (`scripts/prune-amis.sh`).
 
 ### Always launching the newest AMI
 
@@ -73,6 +76,8 @@ Point launch templates at the SSM parameter instead of a fixed AMI ID:
 aws ec2 create-launch-template --launch-template-name web \
   --launch-template-data '{"ImageId":"resolve:ssm:/golden-ami/alma10-arm64/latest","InstanceType":"t4g.small"}'
 ```
+
+For Intel/AMD instance types (t3, m7i, c7a, ...) use `/golden-ami/alma10-x86_64/latest`. The AMI's architecture must match the instance type.
 
 New instances then use the newest AMI. Existing instances keep running their old one until replaced: for an Auto Scaling group, run
 `aws autoscaling start-instance-refresh --auto-scaling-group-name <asg>`.
@@ -115,7 +120,7 @@ The role trust policy only accepts tokens from that environment.
 | `AMI_KMS_KEY_ID` | Customer-managed KMS key ARN (required for sharing) |
 | `AMI_SHARE_ACCOUNTS` | JSON list of account IDs, e.g. `["111122223333"]` |
 | `AMI_SHARE_ORG_ARNS` / `AMI_SHARE_OU_ARNS` | JSON list of Organization / OU ARNs |
-| `KEEP_AMIS` | How many recent AMIs to keep (default `3`) |
+| `KEEP_AMIS` | How many recent AMIs to keep per arch (default `3`) |
 
 ## Sharing the AMI with other AWS accounts
 
