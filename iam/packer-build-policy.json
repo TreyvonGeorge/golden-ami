@@ -41,6 +41,15 @@
         "ec2:TerminateInstances"
       ],
       "Resource": "*"
+    },
+    {
+      "Sid": "PublishLatestAmiId",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:PutParameter",
+        "ssm:GetParameter"
+      ],
+      "Resource": "arn:aws:ssm:us-east-1:288472616344:parameter/golden-ami/*"
     }
   ]
 }

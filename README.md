@@ -60,7 +60,23 @@ The AMI ID is written to `manifest.json`.
 `.github/workflows/packer.yml`:
 
 * **Pull requests:** `packer fmt`/`validate`, ansible syntax check and shellcheck. No AWS access.
-* **Push to `main` / manual run:** builds the AMI in your account. Auth uses GitHub OIDC, so no AWS keys are stored in GitHub.
+* **Push to `main` / manual run / every Monday 06:00 UTC:** builds the AMI in your account. Auth uses GitHub OIDC, so no AWS keys are stored in GitHub.
+  After a successful build, the workflow:
+  1. Writes the AMI ID to SSM parameter **`/golden-ami/alma10-arm64/latest`**.
+  2. Keeps the newest `KEEP_AMIS` AMIs (default 3) and deregisters older ones and deletes their snapshots (`scripts/prune-amis.sh`).
+
+### Always launching the newest AMI
+
+Point launch templates at the SSM parameter instead of a fixed AMI ID:
+
+```sh
+aws ec2 create-launch-template --launch-template-name web \
+  --launch-template-data '{"ImageId":"resolve:ssm:/golden-ami/alma10-arm64/latest","InstanceType":"t4g.small"}'
+```
+
+New instances then use the newest AMI. Existing instances keep running their old one until replaced: for an Auto Scaling group, run
+`aws autoscaling start-instance-refresh --auto-scaling-group-name <asg>`.
+Don't hard-code AMI IDs anywhere: pruning deregisters old AMIs, and launches that reference them will fail.
 
 ### One-time AWS setup (run with admin credentials, in the account that will own the AMI)
 
@@ -99,6 +115,7 @@ The role trust policy only accepts tokens from that environment.
 | `AMI_KMS_KEY_ID` | Customer-managed KMS key ARN (required for sharing) |
 | `AMI_SHARE_ACCOUNTS` | JSON list of account IDs, e.g. `["111122223333"]` |
 | `AMI_SHARE_ORG_ARNS` / `AMI_SHARE_OU_ARNS` | JSON list of Organization / OU ARNs |
+| `KEEP_AMIS` | How many recent AMIs to keep (default `3`) |
 
 ## Sharing the AMI with other AWS accounts
 

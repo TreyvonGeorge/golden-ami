@@ -6,9 +6,10 @@ on:
     branches: [main]
     paths: [packer/**, ansible/**, scripts/**, .github/workflows/packer.yml]
   workflow_dispatch:
-  # Rebuild weekly so new instances start fully patched. Uncomment to enable.
-  # schedule:
-  #   - cron: "0 6 * * 1"
+  # Weekly rebuild (Mondays 06:00 UTC) so new instances start fully patched.
+  # Note: GitHub disables scheduled workflows after 60 days without repo activity.
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -54,6 +55,8 @@ jobs:
       PKR_VAR_ami_users: ${{ vars.AMI_SHARE_ACCOUNTS || '[]' }}
       PKR_VAR_ami_org_arns: ${{ vars.AMI_SHARE_ORG_ARNS || '[]' }}
       PKR_VAR_ami_ou_arns: ${{ vars.AMI_SHARE_OU_ARNS || '[]' }}
+      SSM_PARAM: /golden-ami/alma10-arm64/latest # launch templates: resolve:ssm:/golden-ami/alma10-arm64/latest
+      KEEP_AMIS: ${{ vars.KEEP_AMIS || '3' }}
     steps:
       - uses: actions/checkout@v5
       - uses: hashicorp/setup-packer@v3
@@ -70,11 +73,20 @@ jobs:
           packer validate packer/
       - name: packer build
         run: packer build -color=false -timestamp-ui packer/
-      - name: Report AMI
-        if: success()
+      - name: Publish AMI ID to SSM Parameter Store
+        id: publish
         run: |
-          ami=$(jq -r '.builds[-1].artifact_id' manifest.json)
-          echo "### Built AMI: \`${ami}\`" >> "$GITHUB_STEP_SUMMARY"
+          ami=$(jq -r '.builds[-1].artifact_id' manifest.json | cut -d: -f2)
+          [[ "$ami" == ami-* ]] || { echo "No AMI ID found in manifest.json" >&2; exit 1; }
+          echo "ami=$ami" >> "$GITHUB_OUTPUT"
+          aws ssm put-parameter --name "$SSM_PARAM" --type String \
+            --data-type aws:ec2:image --value "$ami" --overwrite
+          {
+            echo "### Built AMI: \`$ami\`"
+            echo "Published to SSM parameter \`$SSM_PARAM\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Prune old AMIs (keep newest ${{ env.KEEP_AMIS }})
+        run: bash scripts/prune-amis.sh "$KEEP_AMIS" "${{ steps.publish.outputs.ami }}"
       - uses: actions/upload-artifact@v6
         if: always()
         with:
