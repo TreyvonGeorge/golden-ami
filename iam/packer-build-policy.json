@@ -41,19 +41,6 @@
         "ec2:TerminateInstances"
       ],
       "Resource": "*"
-    },
-    {
-      "Sid": "UseAmiKmsKey",
-      "Effect": "Allow",
-      "Action": [
-        "kms:CreateGrant",
-        "kms:Decrypt",
-        "kms:DescribeKey",
-        "kms:Encrypt",
-        "kms:GenerateDataKey*",
-        "kms:ReEncrypt*"
-      ],
-      "Resource": "arn:aws:kms:us-east-1:288472616344:key/KEY_ID"
     }
   ]
 }
