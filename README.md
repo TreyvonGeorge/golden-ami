@@ -85,8 +85,24 @@ Don't hard-code AMI IDs anywhere: pruning deregisters old AMIs, and launches tha
 
 ### One-time AWS setup (run with admin credentials, in the account that will own the AMI)
 
+The files in `iam/` are templates. Fill in your values first (writes to `build/iam/`, which is git-ignored):
+
 ```sh
-ACCOUNT_ID=288472616344   # aws sts get-caller-identity should show this account
+ACCOUNT_ID=$(aws sts get-caller-identity --query Account --output text)
+GITHUB_OWNER=<your-github-user-or-org>
+# GitHub's OIDC subject uses immutable numeric IDs: repo:<owner>@<owner_id>/<repo>@<repo_id>:...
+read -r OWNER_ID REPO_ID < <(gh api "repos/$GITHUB_OWNER/golden-ami" --jq '"\(.owner.id) \(.id)"')
+
+mkdir -p build/iam
+for f in iam/*.json; do
+  sed -e "s/ACCOUNT_ID/$ACCOUNT_ID/g" -e "s/GITHUB_OWNER/$GITHUB_OWNER/g" \
+      -e "s/OWNER_ID/$OWNER_ID/g" -e "s/REPO_ID/$REPO_ID/g" "$f" > "build/$f"
+done
+```
+
+Then, with admin credentials in the account that will own the AMI:
+
+```sh
 
 # 1. Trust GitHub's OIDC issuer (once per account)
 aws iam create-open-id-connect-provider \
@@ -95,32 +111,36 @@ aws iam create-open-id-connect-provider \
 
 # 2. Role that only this repo's `aws` environment can assume
 aws iam create-role --role-name golden-ami-packer \
-  --assume-role-policy-document file://iam/github-oidc-trust.json
+  --assume-role-policy-document file://build/iam/github-oidc-trust.json
 
-# 3. Packer permissions (replace KEY_ID in the KMS statement, or delete that statement if not sharing)
+# 3. Packer permissions
 aws iam put-role-policy --role-name golden-ami-packer \
-  --policy-name packer-build --policy-document file://iam/packer-build-policy.json
+  --policy-name packer-build --policy-document file://build/iam/packer-build-policy.json
 ```
 
 ### GitHub setup
 
 ```sh
-gh variable set AWS_ROLE_ARN --body "arn:aws:iam::$ACCOUNT_ID:role/golden-ami-packer"
-gh variable set AWS_REGION   --body "us-east-1"
+gh secret set AWS_ROLE_ARN --body "arn:aws:iam::$ACCOUNT_ID:role/golden-ami-packer"
+gh variable set AWS_REGION --body "us-east-1"
 ```
 
 Under **Settings → Environments → `aws`**, limit deployment branches to `main` and optionally add required reviewers.
-The role trust policy only accepts tokens from that environment.
+The role trust policy only accepts tokens from that environment. If the repo is public, also set
+**Settings → Actions → General → Fork pull request workflows** to require approval for outside contributors.
 
-| Repo variable | Purpose |
-|---|---|
-| `AWS_ROLE_ARN` | Role assumed through OIDC (required) |
-| `AWS_REGION` | Build region (default `us-east-1`) |
-| `PACKER_SUBNET_ID` | Build subnet if the account has no default VPC. It must assign public IPs. |
-| `AMI_KMS_KEY_ID` | Customer-managed KMS key ARN (required for sharing) |
-| `AMI_SHARE_ACCOUNTS` | JSON list of account IDs, e.g. `["111122223333"]` |
-| `AMI_SHARE_ORG_ARNS` / `AMI_SHARE_OU_ARNS` | JSON list of Organization / OU ARNs |
-| `KEEP_AMIS` | How many recent AMIs to keep per arch (default `3`) |
+Values that identify your AWS account are **secrets**, so they're masked in Actions logs (which are public on a public repo).
+Non-identifying settings are plain variables.
+
+| Name | Kind | Purpose |
+|---|---|---|
+| `AWS_ROLE_ARN` | secret | Role assumed through OIDC (required) |
+| `PACKER_SUBNET_ID` | secret | Build subnet if the account has no default VPC. It must assign public IPs. |
+| `AMI_KMS_KEY_ID` | secret | Customer-managed KMS key ARN (required for sharing) |
+| `AMI_SHARE_ACCOUNTS` | secret | JSON list of account IDs, e.g. `["111122223333"]` |
+| `AMI_SHARE_ORG_ARNS` / `AMI_SHARE_OU_ARNS` | secret | JSON list of Organization / OU ARNs |
+| `AWS_REGION` | variable | Build region (default `us-east-1`) |
+| `KEEP_AMIS` | variable | How many recent AMIs to keep per arch (default `3`) |
 
 ## Sharing the AMI with other AWS accounts
 
@@ -128,11 +148,11 @@ The root volume is encrypted, and **AMIs encrypted with the default `aws/ebs` ke
 To share, use a customer-managed key:
 
 ```sh
-# Replace SHARED_ACCOUNT_ID in the policy first
-aws kms create-key --description "golden-ami EBS" --policy file://iam/kms-key-policy.json
+# Replace SHARE_WITH_ACCOUNT in build/iam/kms-key-policy.json first
+aws kms create-key --description "golden-ami EBS" --policy file://build/iam/kms-key-policy.json
 aws kms create-alias --alias-name alias/golden-ami --target-key-id <KeyId>
-gh variable set AMI_KMS_KEY_ID     --body "arn:aws:kms:us-east-1:$ACCOUNT_ID:key/<KeyId>"
-gh variable set AMI_SHARE_ACCOUNTS --body '["111122223333"]'
+gh secret set AMI_KMS_KEY_ID     --body "arn:aws:kms:us-east-1:$ACCOUNT_ID:key/<KeyId>"
+gh secret set AMI_SHARE_ACCOUNTS --body '["111122223333"]'
 ```
 
 Locally, the same settings are Packer variables, e.g. `packer build -var 'ami_users=["111122223333"]' -var kms_key_id=arn:... packer/`.

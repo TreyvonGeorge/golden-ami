@@ -17,3 +17,6 @@ crash.log
 .vscode/
 # Packer build output (AMI IDs)
 manifest.json
+
+# Filled-in IAM templates (contain your account ID)
+build/

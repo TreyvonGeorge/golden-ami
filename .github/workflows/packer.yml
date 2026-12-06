@@ -49,17 +49,19 @@ jobs:
       fail-fast: false # one arch failing shouldn't cancel the other
       matrix:
         arch: [arm64, x86_64]
-    environment: aws # optional: add required reviewers / restrict to main in repo settings
+    environment: aws # restrict to main (and add reviewers) in repo settings; the OIDC trust only accepts this environment
     permissions:
       contents: read
       id-token: write # OIDC -> AWS, no long-lived keys
+    # Public repo: Actions logs are world-readable. Anything that identifies the AWS account
+    # (role ARN, KMS key, subnet, share targets) comes from secrets so it's masked in logs.
     env:
       PKR_VAR_region: ${{ vars.AWS_REGION || 'us-east-1' }}
-      PKR_VAR_subnet_id: ${{ vars.PACKER_SUBNET_ID }}
-      PKR_VAR_kms_key_id: ${{ vars.AMI_KMS_KEY_ID }}
-      PKR_VAR_ami_users: ${{ vars.AMI_SHARE_ACCOUNTS || '[]' }}
-      PKR_VAR_ami_org_arns: ${{ vars.AMI_SHARE_ORG_ARNS || '[]' }}
-      PKR_VAR_ami_ou_arns: ${{ vars.AMI_SHARE_OU_ARNS || '[]' }}
+      PKR_VAR_subnet_id: ${{ secrets.PACKER_SUBNET_ID }}
+      PKR_VAR_kms_key_id: ${{ secrets.AMI_KMS_KEY_ID }}
+      PKR_VAR_ami_users: ${{ secrets.AMI_SHARE_ACCOUNTS || '[]' }}
+      PKR_VAR_ami_org_arns: ${{ secrets.AMI_SHARE_ORG_ARNS || '[]' }}
+      PKR_VAR_ami_ou_arns: ${{ secrets.AMI_SHARE_OU_ARNS || '[]' }}
       # launch templates: resolve:ssm:/golden-ami/alma10-<arch>/latest
       SSM_PARAM: /golden-ami/alma10-${{ matrix.arch }}/latest
       AMI_NAME_TAG: golden-alma10-${{ matrix.arch }} # scopes prune-amis.sh to this arch
@@ -71,9 +73,10 @@ jobs:
         run: pipx install ansible-core
       - uses: aws-actions/configure-aws-credentials@v5
         with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
           aws-region: ${{ vars.AWS_REGION || 'us-east-1' }}
           role-session-name: golden-ami-${{ github.run_id }}
+          mask-aws-account-id: true
       - name: packer init / validate
         run: |
           packer init packer/
@@ -102,3 +105,4 @@ jobs:
           name: packer-manifest-${{ matrix.arch }}
           path: manifest.json
           if-no-files-found: ignore
+          retention-days: 7

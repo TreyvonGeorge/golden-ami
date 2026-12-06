@@ -4,13 +4,13 @@
     {
       "Effect": "Allow",
       "Principal": {
-        "Federated": "arn:aws:iam::288472616344:oidc-provider/token.actions.githubusercontent.com"
+        "Federated": "arn:aws:iam::ACCOUNT_ID:oidc-provider/token.actions.githubusercontent.com"
       },
       "Action": "sts:AssumeRoleWithWebIdentity",
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:TreyvonGeorge@174052502/golden-ami@1442313089:environment:aws"
+          "token.actions.githubusercontent.com:sub": "repo:GITHUB_OWNER@OWNER_ID/golden-ami@REPO_ID:environment:aws"
         }
       }
     }

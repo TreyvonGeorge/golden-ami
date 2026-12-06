@@ -49,7 +49,7 @@
         "ssm:PutParameter",
         "ssm:GetParameter"
       ],
-      "Resource": "arn:aws:ssm:us-east-1:288472616344:parameter/golden-ami/*"
+      "Resource": "arn:aws:ssm:us-east-1:ACCOUNT_ID:parameter/golden-ami/*"
     }
   ]
 }
